@@ -130,6 +130,7 @@ Watch Options:
   --on-rollover-arg <arg>   Repeatable extra argument for --on-rollover-cmd
   --archive-old-cmd <bin>   Optional old-session archive executable (safe argv, PID-gated)
   --archive-old-arg <arg>   Repeatable extra argument for --archive-old-cmd
+  --require-confirmed-successor  Fail closed on archive unless a distinct successor ID is confirmed
   --transcript-export-cmd <bin>  Optional pre-rollover transcript exporter (safe argv, redacted)
   --transcript-export-arg <arg>  Repeatable extra argument for --transcript-export-cmd
   --scope <name>                 Optional trusted-core scope for indexed transcripts
@@ -516,6 +517,7 @@ async function runWatch(args) {
     process.env.CONTEXT_BATON_AUTO_ARCHIVE === "0" ||
     process.env.CONTEXT_BATON_NO_AUTO_ARCHIVE === "1";
   const archiveOld = !autoArchiveDisabled && archiveOldCmd ? [archiveOldCmd, ...archiveOldArgs] : null;
+  const requireConfirmedSuccessor = args.includes("--require-confirmed-successor");
   const transcriptExport = !autoArchiveDisabled && transcriptExportCmd ? [transcriptExportCmd, ...transcriptExportArgs] : null;
   const expectedPid = expectedPidFile ? JSON.parse(readInput(expectedPidFile)) : null;
   const currentPid = currentPidFile ? JSON.parse(readInput(currentPidFile)) : null;
@@ -547,6 +549,7 @@ async function runWatch(args) {
     apply,
     onRollover,
     archiveOld,
+    requireConfirmedSuccessor,
     transcriptExport,
     scope,
     expectedPid,
