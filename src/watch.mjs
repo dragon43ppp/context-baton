@@ -117,6 +117,7 @@ function buildSummaryEnv(summary) {
     CONTEXT_BATON_GENERATION: summary.generation !== null && summary.generation !== undefined ? String(summary.generation) : "",
     CONTEXT_BATON_HANDOFF_PATH: summary.handoffPath ? String(summary.handoffPath) : "",
     CONTEXT_BATON_DECISION_COUNT: String(summary.decisionCount ?? 0),
+    CONTEXT_BATON_ARCHIVE_ATTEMPTED_AT: summary.archiveAttemptedAt ?? "",
     CONTEXT_BATON_ARCHIVED_AT: summary.archivedAt ? String(summary.archivedAt) : "",
     CONTEXT_BATON_HANDOFF_CONFIRMED:
       summary.handoffConfirmed === null || summary.handoffConfirmed === undefined
@@ -142,6 +143,138 @@ function runCommandSpec(spec, extraArgs = [], cwd = process.cwd(), envExtra = nu
     ...(envExtra ? { env: { ...process.env, ...envExtra } } : {}),
   });
   return { ok: true, stdout: stdout.trim() };
+}
+
+// Receipt fields come only from this invocation. Process success is transport
+// information, and a stale ID from a status file is never proof of a launch.
+function parseReceipt(value) {
+  if (typeof value === "string") {
+    try { value = JSON.parse(value); } catch { return null; }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null ? value : null;
+}
+
+function invokeHook(spec, target, summary, cwd) {
+  try {
+    const result = typeof spec === "function"
+      ? spec(target, { ...summary })
+      : runCommandSpec(spec, [target, JSON.stringify(summary)], cwd, buildSummaryEnv(summary));
+    if (typeof result?.stdout === "string") {
+      if (result.ok === false || result.dryRun === true || result.skipped === true) return { receipt: null };
+      return { receipt: parseReceipt(result.stdout) };
+    }
+    return { receipt: parseReceipt(result) };
+  } catch (err) {
+    // Do not include argv, raw stdout, or host diagnostics in errors.
+    const timedOut = err?.code === "ETIMEDOUT" || err?.name === "TimeoutError";
+    const rejection = !timedOut && typeof err?.status === "number" && parseReceipt(err.stdout);
+    return {
+      receipt: rejection?.ok === false ? rejection : null,
+      failure: timedOut ? "TIMEOUT" : "FAILED",
+      notStarted: Array.isArray(spec) && ["ENOENT", "EACCES"].includes(err?.code),
+    };
+  }
+}
+
+function sessionIdentity(value) {
+  if (typeof value !== "string") return "";
+  const id = value.trim().replace(/^orca_session_id:/, "").trim();
+  if (/^(?:-|orca_session_id:|null$|undefined$)/i.test(id)) return "";
+  return /^[^\s\x00-\x1f\x7f]+$/.test(id) ? id : "";
+}
+
+function normalizeIdentity(field, value) {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  if (field === "worktree") {
+    const id = text.replace(/^id:/i, "").replace(/\\/g, "/").replace(/\/+$/, "");
+    return process.platform === "win32" ? id.toLowerCase() : id;
+  }
+  if (field === "provider" && text.toLowerCase() === "agy") return "antigravity";
+  return text.toLowerCase();
+}
+
+const IDENTITY_FIELDS = {
+  provider: ["provider", "driver", "agent"],
+  host: ["host", "hostId"],
+  worktree: ["worktreeId", "worktree"],
+};
+
+function validateSuccessor(receipt, sessionId, expected, src) {
+  if (!receipt || receipt.ok !== true) return "SUCCESSOR_NOT_CONFIRMED";
+  if (receipt.dryRun === true) return "SUCCESSOR_DRY_RUN";
+  if (receipt.skipped === true) return "SUCCESSOR_SKIPPED";
+  const id = sessionIdentity(receipt.supersededBy ?? receipt.successorId);
+  if (!id) return "MISSING_CONFIRMED_SUCCESSOR";
+  if (id === sessionIdentity(sessionId)) return "SELF_SUPERSESSION_FORBIDDEN";
+  if ([receipt.supersededBy, receipt.successorId, src.supersededBy, src.nextSessionId]
+    .some((hint) => hint != null && sessionIdentity(hint) !== id)) return "SUCCESSOR_ID_MISMATCH";
+  if (receipt.dryRun !== false || receipt.skipped !== false || receipt.error ||
+      receipt.timedOut || receipt.timeout || receipt.launchUncertain || receipt.launched === false ||
+      (receipt.mode !== undefined && receipt.mode !== "on-rollover")) {
+    return "SUCCESSOR_NOT_CONFIRMED";
+  }
+  if (receipt.sourceSessionId != null && sessionIdentity(receipt.sourceSessionId) !== sessionIdentity(sessionId)) {
+    return "SUCCESSOR_SOURCE_MISMATCH";
+  }
+  for (const [field, aliases] of Object.entries(IDENTITY_FIELDS)) {
+    const target = expected[field];
+    const actual = aliases.filter((key) => receipt[key] != null)
+      .map((key) => normalizeIdentity(field, receipt[key]));
+    if ((target != null && (!actual.length || normalizeIdentity(field, target) !== actual[0])) ||
+        actual.some((v) => !v || v !== actual[0])) return "SUCCESSOR_" + field.toUpperCase() + "_MISMATCH";
+  }
+  if ((receipt.handoffConfirmed !== undefined && receipt.handoffConfirmed !== true) ||
+      /^(failed|failure|refused|rejected|dropped|unconfirmed|error|fenced|timed_out)$/i.test(receipt.promptOutcome)) {
+    return "SUCCESSOR_HANDOFF_UNCONFIRMED";
+  }
+  if (receipt.successorHealthy !== undefined && receipt.successorHealthy !== true) return "SUCCESSOR_UNHEALTHY";
+  if (receipt.hostVerified !== true || receipt.ready !== true ||
+      (receipt.state != null && !["ready", "working", "idle", "done", "settled", "completed"].includes(receipt.state)) ||
+      (receipt.successorVerification != null && receipt.successorVerification.ok !== true)) {
+    return "SUCCESSOR_NOT_READY";
+  }
+  return null;
+}
+
+function validateArchive(receipt) {
+  if (!receipt) return "ARCHIVE_UNCONFIRMED";
+  if (receipt.dryRun === true) return "ARCHIVE_DRY_RUN";
+  if (receipt.skipped === true) return "ARCHIVE_SKIPPED";
+  if (receipt.ok !== true || receipt.dryRun !== false || receipt.skipped !== false ||
+      receipt.error || receipt.timedOut || receipt.timeout ||
+      (receipt.mode !== undefined && receipt.mode !== "archive-old")) return "ARCHIVE_DECLINED";
+  for (const field of ["archived", "readbackConfirmed", "readbackVerified"]) {
+    if (field in receipt && receipt[field] !== true) return "ARCHIVE_READBACK_UNCONFIRMED";
+  }
+  if ("readback" in receipt && receipt.readback !== true) {
+    const check = receipt.readback;
+    if (check?.confirmed !== true || check.ok === false || check.archived === false) {
+      return "ARCHIVE_READBACK_UNCONFIRMED";
+    }
+  }
+  return null;
+}
+
+// A file is both an exclusive cross-process claim and a durable tombstone.
+// Even a partial write blocks retries. Never reclaim uncertain launches by age.
+function reserveHandoff(cwd, key) {
+  const base = path.join(cwd, ".context-baton");
+  const dir = path.join(base, "watch-ledger");
+  for (const folder of [base, dir]) {
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(folder).isSymbolicLink()) throw new Error("Invalid watch ledger directory");
+  }
+  const file = path.join(dir, key + ".json");
+  try {
+    fs.writeFileSync(file, '{"state":"reserved"}\n', { flag: "wx", mode: 0o600 });
+    return file;
+  } catch (err) {
+    if (err.code === "EEXIST") return null;
+    throw err;
+  }
 }
 
 function loadSessionSource({ session, statusFile, transcriptFile }) {
@@ -179,7 +312,10 @@ export function runWatchTick({
   freeRamBytes = os.freemem(),
   onRollover = null,
   archiveOld = null,
-  requireConfirmedSuccessor = false,
+  host = null,
+  provider = null,
+  worktree = null,
+  worktreeId = null,
   transcriptExport = null,
   transcriptTrustBoundary = "external_log",
   scope = null,
@@ -197,8 +333,11 @@ export function runWatchTick({
   handoffPrompt = null,
   wrapperPath = "",
   platform = process.platform,
-  now = Date.now(),
+  now = undefined,
 } = {}) {
+  // An injected timestamp freezes test time. In production sample each event separately.
+  const timestamp = () => new Date(now ?? Date.now()).toISOString();
+  const tickTime = now ?? Date.now();
   const src = loadSessionSource({ session, statusFile, transcriptFile });
   const sessionId = String(src.sessionId || src.id || "session-unknown");
   const title = String(src.title || sessionId);
@@ -266,7 +405,7 @@ export function runWatchTick({
       oldSessionId: sessionId,
       history,
       freeBytes: freeRamBytes,
-      now,
+      now: tickTime,
     });
   } catch (err) {
     return {
@@ -286,7 +425,7 @@ export function runWatchTick({
     activeSessions: activeSessions.length > 0 ? activeSessions : (src.activeSessions ?? []),
     lastAccountSwitchAt: lastAccountSwitchAt ?? src.lastAccountSwitchAt ?? null,
     ...(accountSwitchGraceMs !== undefined ? { accountSwitchGraceMs } : {}),
-    now,
+    now: tickTime,
   });
   if (!activeGuard.allowed) {
     return {
@@ -355,37 +494,80 @@ export function runWatchTick({
       apply: false,
       handoffPath: null,
       archived: false,
+      archivedAt: null,
+      archiveAttemptedAt: null,
+      lastError: null,
     };
   }
 
-  // 5. 0-token git snapshot + atomic secret-scrubbed 6-section handoff
-  const gitSnapshot = collectGitSnapshot(effectiveCwd);
-  const safeId = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "session";
-  const handoffPath = path.join(handoffDir, `handoff-${safeId}.md`);
-  const markdown = buildHandoffMarkdown({
-    sessionId,
-    title,
-    cwd: effectiveCwd,
-    tokens,
-    threshold: resolvedThreshold,
-    gitSnapshot,
-    nextSteps,
+  const expected = {
+    host: host ?? src.host ?? src.hostId ?? null,
+    worktree: worktreeId ?? worktree ?? src.worktreeId ?? src.worktree ?? null,
+    provider: provider ?? src.provider ?? driver ?? src.driver ?? src.agent ?? null,
+  };
+  const generation = src.generation == null ? null
+    : typeof src.generation === "number" || (typeof src.generation === "string" && /^\d+$/.test(src.generation))
+      ? Number(src.generation) : NaN;
+  const blocked = (reason) => ({
+    action: "blocked", reason, sessionId, tokens, threshold: resolvedThreshold, apply,
+    archived: false, archivedAt: null, archiveAttemptedAt: null, lastError: reason,
   });
-  writeFileAtomic(handoffPath, markdown);
+  if (onRollover && (!sessionIdentity(src.sessionId || src.id) ||
+      (generation !== null && (!Number.isSafeInteger(generation) || generation < 0)) ||
+      Object.entries(expected).some(([field, v]) => v != null && !normalizeIdentity(field, v)))) {
+    return blocked("INVALID_HANDOFF_IDENTITY");
+  }
+
+  // Reserve before producing artifacts or exporting a transcript. Two watchers
+  // using different output directories still share the same workspace ledger.
+  const key = crypto.createHash("sha256").update(JSON.stringify([
+    normalizeIdentity("host", expected.host ?? os.hostname()),
+    normalizeIdentity("worktree", expected.worktree ?? path.resolve(effectiveCwd)),
+    sessionIdentity(sessionId), generation,
+  ])).digest("hex");
+  let claim;
+  if (onRollover) {
+    try {
+      claim = reserveHandoff(cwd, key);
+    } catch {
+      return blocked("HANDOFF_LEDGER_UNAVAILABLE");
+    }
+    if (!claim) return blocked("HANDOFF_ALREADY_RESERVED");
+  }
+
+  // 5. Isolate artifacts across generations and sanitized ID collisions.
+  const safeId = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "session";
+  const handoffPath = path.join(handoffDir, `handoff-${safeId}-${key.slice(0, 16)}.md`);
+  try {
+    writeFileAtomic(handoffPath, buildHandoffMarkdown({
+      sessionId, title, cwd: effectiveCwd, tokens, threshold: resolvedThreshold,
+      gitSnapshot: collectGitSnapshot(effectiveCwd), nextSteps,
+    }));
+  } catch (err) {
+    if (claim) fs.unlinkSync(claim); // No hook could have run yet.
+    throw err;
+  }
 
   // 6. Build structured summary payload
   const effectiveExpectedPid = expectedPid ?? src.expectedPid ?? null;
   const effectiveCurrentPid = currentPid ?? src.currentPid ?? null;
   const summaryBase = {
     title: redactSecrets(title),
-    supersededBy: src.supersededBy ?? src.nextSessionId ?? null,
+    sourceSessionId: sessionId,
+    provider: expected.provider,
+    driver: driver ?? src.driver ?? src.agent ?? expected.provider,
+    host: expected.host,
+    worktreeId: expected.worktree,
+    supersededBy: null,
     batonId: src.batonId ?? src.baton_id ?? null,
-    generation: Number.isFinite(Number(src.generation)) ? Number(src.generation) : null,
+    generation,
     handoffPath,
     decisionCount: Number.isFinite(Number(src.decisionCount ?? src.decision_count))
       ? Number(src.decisionCount ?? src.decision_count)
       : 0,
+    archiveAttemptedAt: null,
     archivedAt: null,
+    lastError: null,
   };
 
   // 6a. Pre-rollover redacted transcript snapshot export (opt-in, safe argv, no shell)
@@ -397,7 +579,7 @@ export function runWatchTick({
     try {
       const exportEnv = buildSummaryEnv(summaryBase);
       const expRes = typeof transcriptExport === "function"
-        ? runCommandSpec(transcriptExport, [sessionId, summaryBase], effectiveCwd)
+        ? runCommandSpec(transcriptExport, [sessionId, { ...summaryBase }], effectiveCwd)
         : runCommandSpec(transcriptExport, [sessionId, JSON.stringify(summaryBase)], effectiveCwd, exportEnv);
       const rawSnapshot =
         typeof expRes === "string"
@@ -415,7 +597,7 @@ export function runWatchTick({
           repoRoot: effectiveCwd,
           sessionId,
           text: redactedSnapshot,
-          timestamp: new Date(now),
+          timestamp: new Date(tickTime),
           scope,
           trustBoundary: transcriptTrustBoundary,
           secretPolicy: "redact",
@@ -430,150 +612,67 @@ export function runWatchTick({
     }
   }
 
-  // 6b. Launch successor window via safe hook/execFileSync array (no raw shell)
-  let successor = { ok: false, skipped: true };
-  let successorMeta = {};
+  // 6b. Only a fresh positive receipt can authorize the archive hook.
+  let launchError = null;
   if (onRollover) {
-    try {
-      const rolloverEnv = buildSummaryEnv(summaryBase);
-      const res = typeof onRollover === "function"
-        ? runCommandSpec(onRollover, [handoffPath, summaryBase], effectiveCwd)
-        : runCommandSpec(onRollover, [handoffPath, JSON.stringify(summaryBase)], effectiveCwd, rolloverEnv);
-      successor = res && typeof res === "object" ? { ...res, ok: res.ok !== false } : { ok: Boolean(res) };
+    const { receipt, failure, notStarted } = invokeHook(onRollover, handoffPath, summaryBase, effectiveCwd);
+    launchError = failure ? "SUCCESSOR_LAUNCH_" + failure
+      : receipt?.ok === false ? "SUCCESSOR_LAUNCH_FAILED"
+      : validateSuccessor(receipt, sessionId, expected, src);
+    if (!launchError) {
+      summaryBase.supersededBy = sessionIdentity(receipt.supersededBy ?? receipt.successorId);
+      if (!summaryBase.batonId && typeof receipt.batonId === "string") summaryBase.batonId = receipt.batonId;
+      summaryBase.hostVerified = true;
+      summaryBase.ready = true;
+      summaryBase.handoffConfirmed = receipt.handoffConfirmed;
+      summaryBase.successorHealthy = receipt.successorHealthy;
+      summaryBase.promptOutcome = receipt.promptOutcome;
+    }
 
-      let parsedOut = null;
-      if (typeof successor.stdout === "string" && successor.stdout.trim().startsWith("{")) {
-        try {
-          parsedOut = JSON.parse(successor.stdout.trim());
-        } catch {}
-      }
-      const metaSrc = parsedOut && typeof parsedOut === "object" ? parsedOut : successor;
-      if (metaSrc && typeof metaSrc === "object") {
-        successorMeta = metaSrc;
-        if (metaSrc.ok === false) {
-          successor.ok = false;
-        }
-        if (metaSrc.supersededBy && !summaryBase.supersededBy) {
-          summaryBase.supersededBy = String(metaSrc.supersededBy);
-        }
-        if (metaSrc.batonId && !summaryBase.batonId) {
-          summaryBase.batonId = String(metaSrc.batonId);
-        }
-        if ("handoffConfirmed" in metaSrc) {
-          summaryBase.handoffConfirmed = Boolean(metaSrc.handoffConfirmed);
-        }
-        if ("successorHealthy" in metaSrc) {
-          summaryBase.successorHealthy = Boolean(metaSrc.successorHealthy);
-        }
-        if (metaSrc.promptOutcome !== undefined) {
-          summaryBase.promptOutcome = metaSrc.promptOutcome;
-        }
-      }
-      if (!successor.ok) {
-        const errDetail =
-          (successorMeta && (successorMeta.error || successorMeta.reason)) ||
-          "successor hook returned ok=false";
-        return {
-          action: "rollover_failed",
-          reason: "SUCCESSOR_LAUNCH_FAILED",
-          sessionId,
-          tokens,
-          threshold: resolvedThreshold,
-          handoffPath,
-          transcriptExported,
-          transcriptPath,
-          transcriptSeq,
-          transcriptExportReason,
-          archived: false,
-          summary: summaryBase,
-          error: redactSecrets(String(errDetail)),
-          apply: true,
-        };
-      }
-    } catch (err) {
-      return {
-        action: "rollover_failed",
-        reason: "SUCCESSOR_LAUNCH_FAILED",
-        sessionId,
-        tokens,
-        threshold: resolvedThreshold,
-        handoffPath,
-        transcriptExported,
-        transcriptPath,
-        transcriptSeq,
-        transcriptExportReason,
-        archived: false,
-        summary: summaryBase,
-        error: redactSecrets(err instanceof Error ? err.message : String(err)),
-        apply: true,
-      };
+    // A timeout, malformed response or ambiguous ID may hide a successful
+    // launch. Only release the claim when the hook explicitly did not launch.
+    const retryable = notStarted || (
+      (receipt?.ok === false || receipt?.dryRun === true || receipt?.skipped === true) &&
+      !receipt.supersededBy && !receipt.successorId && !receipt.timedOut && !receipt.timeout &&
+      !receipt.launchUncertain && receipt.launched !== true
+    );
+    try {
+      if (retryable) fs.unlinkSync(claim);
+      else writeFileAtomic(claim, JSON.stringify({
+        state: launchError ? "unverified" : "launched", generation, lastError: launchError,
+      }) + "\n");
+    } catch {
+      launchError = "HANDOFF_LEDGER_UNAVAILABLE";
     }
   }
 
-  // 7. Close/archive old window ONLY if successor succeeded, is confirmed healthy, AND PID identity verified
-  let archived = false;
+  // 7. PID validation remains mandatory, even for a host-verified successor.
   let archiveReason = "NOT_REQUESTED";
   if (archiveOld) {
-    const mustConfirmSuccessor =
-      Boolean(requireConfirmedSuccessor) ||
-      successorMeta?.mode === "on-rollover" ||
-      successorMeta?.requireConfirmedSuccessor === true;
-    const confirmedSuccessorId = String(summaryBase.supersededBy || "").trim();
-
-    if (!onRollover || !successor.ok) {
-      archiveReason = "SUCCESSOR_NOT_CONFIRMED";
-    } else if (successorMeta?.dryRun === true) {
-      archiveReason = "SUCCESSOR_DRY_RUN";
-    } else if (successorMeta?.handoffConfirmed === false) {
-      archiveReason = "SUCCESSOR_HANDOFF_UNCONFIRMED";
-    } else if (successorMeta?.successorHealthy === false) {
-      archiveReason = "SUCCESSOR_UNHEALTHY";
-    } else if (confirmedSuccessorId && confirmedSuccessorId === sessionId) {
-      archiveReason = "SELF_SUPERSESSION_FORBIDDEN";
-    } else if (mustConfirmSuccessor && !confirmedSuccessorId) {
-      archiveReason = "MISSING_CONFIRMED_SUCCESSOR";
-    } else {
+    archiveReason = launchError || (!onRollover ? "SUCCESSOR_NOT_CONFIRMED" : null);
+    if (!archiveReason) {
       const pidCheck = verifyPidIdentity(effectiveExpectedPid, effectiveCurrentPid);
       if (!pidCheck.ok) {
         archiveReason = `PID_VERIFY_FAILED:${pidCheck.reason}`;
       } else {
-        summaryBase.archivedAt = new Date(now).toISOString();
-        try {
-          const archiveEnv = buildSummaryEnv(summaryBase);
-          const aRes = typeof archiveOld === "function"
-            ? runCommandSpec(archiveOld, [sessionId, summaryBase], effectiveCwd)
-            : runCommandSpec(archiveOld, [sessionId, JSON.stringify(summaryBase)], effectiveCwd, archiveEnv);
-          if (aRes && typeof aRes === "object") {
-            let parsedOut = null;
-            if (typeof aRes.stdout === "string" && aRes.stdout.trim()) {
-              try {
-                parsedOut = JSON.parse(aRes.stdout.trim());
-              } catch {}
-            }
-            if (parsedOut && typeof parsedOut === "object" && ("ok" in parsedOut || "skipped" in parsedOut)) {
-              archived = parsedOut.ok === true && parsedOut.skipped !== true;
-              archiveReason = archived
-                ? (parsedOut.reason ? String(parsedOut.reason) : "ARCHIVED")
-                : (parsedOut.reason ? `ARCHIVE_SKIPPED:${parsedOut.reason}` : "ARCHIVE_DECLINED");
-            } else {
-              archived = aRes.ok !== false && aRes.skipped !== true;
-              archiveReason = archived ? "ARCHIVED" : "ARCHIVE_DECLINED";
-            }
-          } else {
-            archived = Boolean(aRes);
-            archiveReason = archived ? "ARCHIVED" : "ARCHIVE_DECLINED";
-          }
-        } catch (err) {
-          summaryBase.archivedAt = null;
-          archiveReason = `ARCHIVE_FAILED:${redactSecrets(err instanceof Error ? err.message : String(err))}`;
+        summaryBase.archiveAttemptedAt = timestamp();
+        const { receipt, failure } = invokeHook(archiveOld, sessionId, summaryBase, effectiveCwd);
+        archiveReason = failure ? "ARCHIVE_" + failure : validateArchive(receipt);
+        if (!archiveReason) {
+          summaryBase.archivedAt = timestamp();
+          archiveReason = "ARCHIVED";
         }
       }
     }
   }
 
+  const archived = summaryBase.archivedAt !== null;
+  summaryBase.lastError = launchError || (archiveOld && !archived ? archiveReason : null);
+  const failed = launchError && launchError !== "SUCCESSOR_DRY_RUN";
   return {
-    action: "rolled_over",
-    reason: "OK",
+    action: failed ? "rollover_failed" : "rolled_over",
+    reason: launchError || "OK",
+    ...(failed ? { error: launchError } : {}),
     sessionId,
     tokens,
     threshold: resolvedThreshold,
@@ -583,9 +682,12 @@ export function runWatchTick({
     transcriptPath,
     transcriptSeq,
     transcriptExportReason,
-    successorOk: Boolean(successor.ok && !successor.skipped),
+    successorOk: Boolean(onRollover && !launchError),
     archived,
     archiveReason,
+    archiveAttemptedAt: summaryBase.archiveAttemptedAt,
+    archivedAt: summaryBase.archivedAt,
+    lastError: summaryBase.lastError,
     summary: summaryBase,
     apply: true,
   };

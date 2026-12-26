@@ -604,6 +604,7 @@ export function listOrcaAgents(orcaExe, mockAgentsFile = null) {
     });
   }
   const parsed = JSON.parse(raw);
+  if (parsed?.ok === false) return [];
   const agents =
     parsed?.result?.agents ??
     parsed?.data?.agents ??
@@ -915,10 +916,10 @@ export function verifySuccessorSession({
   const outcome = extractAgentOutcome(found, psAgent);
   const interrupted = Boolean(found.interrupted || psAgent?.interrupted);
 
-  if (expectedWorktreeId && found.worktreeId) {
+  if (expectedWorktreeId) {
     const expWt = normalizeWorktreeIdentity(expectedWorktreeId);
     const curWt = normalizeWorktreeIdentity(found.worktreeId);
-    if (expWt && curWt && expWt !== curWt) {
+    if (!expWt || !curWt || expWt !== curWt) {
       return {
         ok: false,
         reason: "SUCCESSOR_WORKTREE_MISMATCH",
@@ -1372,14 +1373,28 @@ function handleOnRollover({ target, summary, flags, protectedIds }) {
     };
   }
 
-  const result = runOrcaJson(flags.orcaExe, args);
+  let result;
+  try {
+    result = runOrcaJson(flags.orcaExe, args);
+  } catch (err) {
+    // A process error after dispatch may conceal a successful launch.
+    const notStarted = ["ENOENT", "EACCES"].includes(err?.code);
+    return {
+      exitCode: 1,
+      payload: {
+        ok: false, mode: "on-rollover", launchUncertain: !notStarted,
+        error: notStarted ? "ORCA_LAUNCH_FAILED" : "ORCA_LAUNCH_UNCONFIRMED",
+      },
+    };
+  }
   const launch = extractLaunchOutcome(result);
   const supersededBy = launch.orcaSessionId || launch.terminalHandle || null;
-  const launchOk = !(result && result.ok === false) && Boolean(supersededBy) && launch.promptHealthy;
+  const launchOk = result?.ok === true && !result.dryRun && !result.skipped &&
+    Boolean(supersededBy) && launch.promptHealthy;
 
   if (!launchOk) {
     const errCode =
-      result && result.ok === false
+      result?.ok !== true
         ? "ORCA_LAUNCH_FAILED"
         : !supersededBy
           ? "MISSING_LAUNCHED_SESSION_ID"
@@ -1391,6 +1406,7 @@ function handleOnRollover({ target, summary, flags, protectedIds }) {
         dryRun: false,
         mode: "on-rollover",
         error: errCode,
+        launchUncertain: result?.ok !== false || Boolean(supersededBy),
         supersededBy,
         handoffConfirmed: false,
         promptOutcome: launch.promptOutcome,
@@ -1401,6 +1417,42 @@ function handleOnRollover({ target, summary, flags, protectedIds }) {
         command: flags.orcaExe,
         args,
         result,
+      },
+    };
+  }
+
+  // Submission is not readiness. Resolve the returned identity from a fresh
+  // host listing before renaming a successor or issuing an archive permit.
+  let refreshed;
+  try {
+    refreshed = listOrcaAgents(flags.orcaExe, flags.mockAgentsFile);
+  } catch {
+    // Losing the host reply after launch must never authorize a second launch.
+    refreshed = [];
+  }
+  const successor = refreshed.find((agent) => launch.orcaSessionId
+    ? stripOrcaSessionPrefix(agent.orcaSessionId || agent.id) === supersededBy
+    : (agent.terminalHandle || agent.handle || agent.paneKey) === supersededBy);
+  const observedProvider = successor?.provider || successor?.agent || successor?.driver;
+  const verification = verifySuccessorSession({
+    successorId: supersededBy,
+    retiredSessionId: summary.sourceSessionId,
+    expectedWorktreeId: worktreeId,
+    handoffPath: resolvedHandoffPath,
+    promptOutcome: launch.promptOutcome,
+    requireSuccessorIdle: flags.requireSuccessorIdle,
+    agents: successor ? [successor] : [],
+  });
+  const actualId = stripOrcaSessionPrefix(successor?.orcaSessionId || successor?.id);
+  if (!verification.ok || !String(observedProvider || "").trim() ||
+      normalizeDriver(observedProvider) !== driver || protectedIds.has(actualId) ||
+      (actualId && actualId === stripOrcaSessionPrefix(summary.sourceSessionId))) {
+    return {
+      exitCode: 1,
+      payload: {
+        ok: false, mode: "on-rollover", dryRun: false, skipped: false, supersededBy,
+        launched: true, hostVerified: false, ready: false,
+        error: verification.ok ? "SUCCESSOR_BINDING_UNCONFIRMED" : verification.reason,
       },
     };
   }
@@ -1444,6 +1496,11 @@ function handleOnRollover({ target, summary, flags, protectedIds }) {
       ok: true,
       dryRun: false,
       mode: "on-rollover",
+      skipped: false,
+      hostVerified: true,
+      ready: true,
+      host: "orca",
+      provider: normalizeDriver(observedProvider),
       supersededBy,
       orcaSessionId: launch.orcaSessionId,
       terminalHandle: launch.terminalHandle,
@@ -1456,7 +1513,7 @@ function handleOnRollover({ target, summary, flags, protectedIds }) {
       titleStyle,
       renamedSuccessor,
       projectLabel,
-      worktreeId: launch.worktreeId || worktreeId,
+      worktreeId: successor.worktreeId,
       driver,
       cwd,
       handoffPath,
@@ -1467,6 +1524,22 @@ function handleOnRollover({ target, summary, flags, protectedIds }) {
       result,
     },
   };
+}
+
+function confirmedHostAction(response) {
+  if (response?.ok !== true) return false;
+  for (const data of [response, response.result]) {
+    if (data == null) continue;
+    if (typeof data !== "object" || data.ok === false || data.dryRun || data.skipped ||
+        data.error || data.timedOut || data.archived === false || data.closed === false) return false;
+    if ("readbackConfirmed" in data && data.readbackConfirmed !== true) return false;
+    if ("readbackVerified" in data && data.readbackVerified !== true) return false;
+    if ("readback" in data && data.readback !== true &&
+        (data.readback?.confirmed !== true || data.readback.ok === false || data.readback.archived === false)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function handleArchiveOld({ target, summary, flags, protectedIds }) {
@@ -1562,6 +1635,17 @@ function handleArchiveOld({ target, summary, flags, protectedIds }) {
     flags.handoff || summary.handoffPath || process.env.CONTEXT_BATON_HANDOFF_PATH || ""
   );
   const expectedWorktreeId = flags.worktree || summary.worktreeId || matched?.worktreeId || null;
+
+  if (summary.sourceSessionId && (
+    stripOrcaSessionPrefix(summary.sourceSessionId) !== sessionId ||
+    !matched?.worktreeId ||
+    normalizeWorktreeIdentity(matched.worktreeId) !== normalizeWorktreeIdentity(expectedWorktreeId)
+  )) {
+    return {
+      exitCode: 0,
+      payload: { ok: false, skipped: true, mode: "archive-old", reason: "SOURCE_BINDING_MISMATCH" },
+    };
+  }
 
   const successorCheck = verifySuccessorSession({
     orcaExe: flags.mockAgentsFile ? null : flags.orcaExe,
@@ -1688,17 +1772,17 @@ function handleArchiveOld({ target, summary, flags, protectedIds }) {
   if (!flags.dryRun) {
     try {
       result = runOrcaJson(flags.orcaExe, args);
-      primaryOk = !(result && result.ok === false);
+      primaryOk = confirmedHostAction(result);
     } catch (err) {
       primaryOk = false;
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
     // If an advertised `chat close`/`chat archive` command failed at runtime, fall back cleanly to `orca chat rename`.
-    if (!primaryOk && primaryAction === "chat_close") {
+    if (!primaryOk && primaryAction === "chat_close" && result?.ok === false) {
       const fallbackArgs = ["chat", "rename", "--session", sessionId, "--name", meta.renamedTitle, "--json"];
       const fallbackRes = runOrcaJson(flags.orcaExe, fallbackArgs);
-      primaryOk = !(fallbackRes && fallbackRes.ok === false);
+      primaryOk = confirmedHostAction(fallbackRes);
       primaryAction = "chat_rename_fallback";
       args = fallbackArgs;
       result = fallbackRes;
@@ -1731,6 +1815,8 @@ function handleArchiveOld({ target, summary, flags, protectedIds }) {
     payload: {
       ok: primaryOk,
       dryRun: flags.dryRun,
+      skipped: flags.dryRun || primaryAction === "chat_rename_fallback",
+      archived: primaryOk && !flags.dryRun && primaryAction !== "chat_rename_fallback",
       mode: "archive-old",
       kind,
       primaryAction,

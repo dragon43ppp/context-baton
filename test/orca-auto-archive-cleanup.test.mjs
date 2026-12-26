@@ -61,6 +61,7 @@ if (args[0] === "agent-context") {
   const hit = (state.agents || []).find((a) => a.orcaSessionId === idArg);
   out({ ok: true, result: { orcaSessionId: idArg, kind: hit?.kind || "chat", places: hit ? [hit] : [] } });
 } else if (cmd2 === "agent launch") {
+  if (state.loseLaunchReply) process.exit(2);
   if (state.launchError) {
     out({ ok: false, error: state.launchError }, state.launchExitCode ?? 0);
   }
@@ -84,7 +85,7 @@ if (args[0] === "agent-context") {
       {
         orcaSessionId: launched.result.outcome.sessionId,
         kind: launched.result.outcome.kind === "terminal" ? "terminal" : "chat",
-        agent: "codex",
+        agent: state.launchedAgentProvider || "codex",
         state: state.launchedAgentState || "working",
         worktreeId: launched.result.worktreeId,
         workspace: "alpha",
@@ -98,7 +99,7 @@ if (args[0] === "agent-context") {
   if (state.failChatClose) {
     out({ ok: false, error: "incompatible_runtime" }, 0);
   }
-  out({ ok: true, result: { archived: true } });
+  out(state.archiveResponse || { ok: true, result: { archived: true } });
 } else if (cmd2 === "chat rename") {
   const sIdx = args.indexOf("--session");
   const nIdx = args.indexOf("--name");
@@ -344,6 +345,8 @@ test("mocked CLI: chat auto-archive/close when CLI advertises `chat archive`, pl
     assert.equal(fallbackRes.payload.ok, true);
     assert.equal(fallbackRes.payload.primaryAction, "chat_rename_fallback");
     assert.equal(fallbackRes.payload.fallbackUsed, true);
+    assert.equal(fallbackRes.payload.archived, false);
+    assert.equal(fallbackRes.payload.skipped, true);
     assert.equal(fallbackRes.payload.renamedTitle, "[已归档] Alpha feature work");
     assert.equal(fallbackRes.payload.failedBadgeStuck, true);
     assert.deepEqual(fallbackRes.payload.cliGaps, [
@@ -699,6 +702,83 @@ test("fail-closed resource release: refuses to close protected, active, or uncon
   }
 });
 
+test("CB-01 | submitted launch without a matching ready host record cannot rename or retire", (t) => {
+  const dir = mkTmpDir("cb-host-proof-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mock = writeMockOrcaCli(dir);
+  const pid = { pid: 4901, name: "node.exe", createdAtMs: 1700000000000 };
+  const worktreeId = "test::" + dir;
+  const old = { orcaSessionId: "source", state: "done", agent: "codex", kind: "chat", worktreeId };
+  for (const [index, change] of [
+    { autoRegisterLaunchedAgent: false },
+    { launchedAgentState: "launching" },
+    { launchedAgentState: "failed" },
+    { defaultWorktreeId: "other::C:/different" },
+    { launchedAgentProvider: "other" },
+  ].entries()) {
+    mock.clearCalls();
+    mock.setState({ agents: [old], defaultWorktreeId: worktreeId, autoRegisterLaunchedAgent: true, ...change });
+    let archives = 0;
+    const opts = {
+      session: { sessionId: "source", title: "Test", tokens: 250000, output: IDLE_OUTPUT, generation: index + 1 },
+      cwd: dir, freeRamBytes: 8 * GiB, apply: true, expectedPid: pid, currentPid: pid,
+      onRollover: [process.execPath, ADAPTER_SCRIPT, "--apply", "--orca-exe", mock.cliPath, "--cwd", dir],
+      archiveOld: () => { archives++; return { ok: true, dryRun: false, skipped: false }; },
+    };
+    const result = runWatchTick(opts);
+    assert.equal(result.successorOk, false);
+    assert.equal(result.archived, false);
+    assert.equal(result.summary.archiveAttemptedAt, null);
+    assert.equal(archives, 0);
+    assert.equal(runWatchTick(opts).reason, "HANDOFF_ALREADY_RESERVED");
+    assert.deepEqual(mock.readCalls().map((args) => args.slice(0, 2).join(" ")), [
+      "agent list", "agent launch", "agent list",
+    ]);
+  }
+});
+
+test("CB-02 | an Orca process losing its reply after dispatch keeps the reservation", (t) => {
+  const dir = mkTmpDir("cb-launch-unknown-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mock = writeMockOrcaCli(dir);
+  const worktreeId = "mock::" + dir;
+  mock.setState({
+    agents: [{ orcaSessionId: "old", state: "done", worktreeId, agent: "codex" }],
+    loseLaunchReply: true,
+  });
+  const opts = {
+    session: { sessionId: "old", tokens: 250000, output: IDLE_OUTPUT, generation: 1 },
+    cwd: dir, freeRamBytes: 8 * GiB, apply: true,
+    onRollover: [process.execPath, ADAPTER_SCRIPT, "--apply", "--orca-exe", mock.cliPath, "--cwd", dir],
+  };
+  assert.equal(runWatchTick(opts).action, "rollover_failed");
+  assert.equal(runWatchTick(opts).reason, "HANDOFF_ALREADY_RESERVED");
+  assert.equal(mock.readCalls().filter((args) => args[1] === "launch").length, 1);
+});
+
+test("CB-03 | nested Orca archive readback rejection cannot become a successful receipt", (t) => {
+  const dir = mkTmpDir("cb-host-archive-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mock = writeMockOrcaCli(dir);
+  const worktreeId = "test::" + dir;
+  const handoffPath = path.join(dir, "receipt.md");
+  fs.writeFileSync(handoffPath, "synthetic");
+  mock.setState({
+    agents: [
+      { orcaSessionId: "old", kind: "chat", state: "done", worktreeId },
+      { orcaSessionId: "new", kind: "chat", state: "working", worktreeId },
+    ],
+    commands: [{ path: ["chat", "archive"] }],
+    archiveResponse: { ok: true, result: { readbackConfirmed: false } },
+  });
+  const result = runHook(["archive-old", "old", JSON.stringify({
+    supersededBy: "new", handoffPath, handoffConfirmed: true,
+  }), "--orca-exe", mock.cliPath]);
+  assert.equal(result.payload.ok, false);
+  assert.equal(result.payload.archived, false);
+  assert.equal(mock.readCalls().some((args) => args[1] === "rename"), false);
+});
+
 test("watch + orca-archive-adapter.example.mjs end-to-end: dry-run safe by default, fail-closed on missing successor, and full apply relay", () => {
   const dir = mkTmpDir("cb-adapter-e2e-");
   try {
@@ -758,7 +838,7 @@ test("watch + orca-archive-adapter.example.mjs end-to-end: dry-run safe by defau
     // 2) Fail-closed in watch.mjs when `requireConfirmedSuccessor: true` and hook omits `supersededBy`
     let archiveCalledOnUnconfirmed = false;
     const unconfirmedTick = runWatchTick({
-      session: { sessionId: "e2e-old-1", tokens: 210000, output: IDLE_OUTPUT },
+      session: { sessionId: "e2e-old-1", generation: 1, tokens: 210000, output: IDLE_OUTPUT },
       cwd: dir,
       handoffDir: path.join(dir, ".handoff"),
       apply: true,
@@ -782,6 +862,10 @@ test("watch + orca-archive-adapter.example.mjs end-to-end: dry-run safe by defau
     const liveAdapterTick = runWatchTick({
       session: {
         sessionId: "e2e-old-1",
+        generation: 2,
+        host: "orca",
+        provider: "codex",
+        worktreeId: `wt-e2e::${dir}`,
         title: "[接2] E2E service refactor v2",
         tokens: 210000,
         output: IDLE_OUTPUT,

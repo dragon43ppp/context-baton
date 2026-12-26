@@ -9,6 +9,10 @@ import { searchTranscript } from "../src/trusted-core.mjs";
 const IDLE_OUTPUT = "assistant: Done. All tests pass.\n──────────\n› \n──────────\n";
 const BUSY_OUTPUT = "⠋ Thinking (4s • esc to interrupt)\nRunning build...";
 const GiB = 1024 ** 3;
+const archivedReceipt = { ok: true, dryRun: false, skipped: false };
+const readyReceipt = (supersededBy) => ({
+  ok: true, dryRun: false, skipped: false, supersededBy, hostVerified: true, ready: true,
+});
 
 function mkTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -100,11 +104,11 @@ test("watch rolls over, writes scrubbed handoff, and archives old only after suc
       onRollover: (hoPath) => {
         calls.push("launch");
         assert.equal(fs.existsSync(hoPath), true);
-        return { ok: true };
+        return readyReceipt("s4-next");
       },
       archiveOld: (sid) => {
         calls.push(`archive:${sid}`);
-        return { ok: true };
+        return archivedReceipt;
       },
     });
     assert.equal(res.action, "rolled_over");
@@ -271,11 +275,11 @@ test("watch passes structured summary payload to rollover and archive hooks", ()
       now: Date.parse("2026-12-22T01:00:00.000Z"),
       onRollover: (_hoPath, summary) => {
         rolloverSummary = { ...summary };
-        return { ok: true, supersededBy: "s11" };
+        return readyReceipt("s11");
       },
       archiveOld: (_sid, summary) => {
-        archiveSummary = { ...summary };
-        return { ok: true };
+        archiveSummary = summary;
+        return archivedReceipt;
       },
     });
     assert.equal(res.action, "rolled_over");
@@ -287,7 +291,10 @@ test("watch passes structured summary payload to rollover and archive hooks", ()
     assert.equal(rolloverSummary.archivedAt, null);
     assert.equal(archiveSummary.supersededBy, "s11");
     assert.equal(archiveSummary.handoffPath, res.handoffPath);
-    assert.equal(archiveSummary.archivedAt, "2026-12-22T01:00:00.000Z");
+    assert.equal(archiveSummary.archivedAt, null);
+    assert.equal(archiveSummary.archiveAttemptedAt, "2026-12-22T01:00:00.000Z");
+    assert.equal(res.summary.archivedAt, "2026-12-22T01:00:00.000Z");
+    assert.equal(res.summary.lastError, null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -307,7 +314,7 @@ test("watch blocks archiveOld when PID verification fails or is missing", () => 
       freeRamBytes: 8 * GiB,
       expectedPid: { pid: 1001, name: "node.exe", createdAtMs: 1700000000000 },
       currentPid: { pid: 2002, name: "node.exe", createdAtMs: 1700000000000 },
-      onRollover: () => ({ ok: true }),
+      onRollover: () => readyReceipt("s12"),
       archiveOld: () => {
         archived = true;
         return { ok: true };
@@ -359,7 +366,7 @@ test("watch runs pre-rollover redacted transcript export before onRollover and i
       },
       onRollover: () => {
         events.push("rollover");
-        return { ok: true, supersededBy: "s-tx-2" };
+        return readyReceipt("s-tx-2");
       },
     });
 
@@ -397,7 +404,7 @@ test("watch records transcript export failure without crashing rollover", () => 
       transcriptExport: () => {
         throw new Error("exporter unavailable");
       },
-      onRollover: () => ({ ok: true }),
+      onRollover: () => readyReceipt("s-tx-err-next"),
     });
     assert.equal(res.action, "rolled_over");
     assert.equal(res.successorOk, true);

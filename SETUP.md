@@ -64,6 +64,24 @@ Short tasks `<60K` tokens, tight cache-warm editing loops, or `UNKNOWN`/`WAITING
     - `ORCA_CHAT_CLOSE_UNAVAILABLE`: Orca's CLI currently exposes `orca chat rename` (`agentSession.rename`) only; closing `structured-agent-session-*` tabs (`agent_session_tabs`) is renderer-owned. Until `orca chat close` / `orca chat archive` lands upstream, the adapter falls back non-destructively to a compact `[已归档] <title>` rename while keeping active session titles calm and clean (no `[接N]` clutter).
     - `ORCA_CHAT_DISMISS_FAILURE_UNAVAILABLE`: Orca workspace cards bubble up a red `Failed` badge from any open row in `agent_session_tabs` whose `lastTurn.outcome === "failure"`. `preview-cleanup` pinpoints the exact retired session IDs causing the badge so they can be closed once in the Orca UI without deleting history.
 
+### Watch hook receipts and retries / 监听钩子回执与重试
+
+A command hook must write a single JSON object to stdout. A synchronous callback can return the same object. The launch hook must confirm the successor through the host before reporting readiness. For example, a launch receipt for a source on Orca with the Codex provider could be
+
+```json
+{"ok":true,"dryRun":false,"skipped":false,"supersededBy":"new-session","hostVerified":true,"ready":true,"provider":"codex","host":"orca","worktreeId":"example"}
+```
+
+The successor must be distinct from the source. Supply matching provider, host and worktree fields whenever the watcher expects them. A stale status ID, successful exit or submitted prompt cannot authorize archival. The PID check still runs immediately before the archive hook. This is mandatory even without `--require-confirmed-successor`.
+
+The archive hook receives `archiveAttemptedAt` and a null `archivedAt`. Return `{"ok":true,"dryRun":false,"skipped":false}` only for a confirmed archive. If the host provides readback, include `readbackConfirmed` as a boolean. A failed check, timeout, preview, skip or rename-only fallback leaves `archivedAt` null and sets `lastError`.
+
+Watchers sharing a workspace must use the same `--cwd`. Before launch, the watcher exclusively creates a record under `.context-baton/watch-ledger/` keyed by host, worktree, source session and generation. An omitted generation is a single stable key. Explicit rejection, skip or preview with no launched successor permits retry. After a successful or uncertain launch, including a lost reply, subsequent ticks return `HANDOFF_ALREADY_RESERVED` even after restart. Inspect the host before starting a genuinely new generation. An archive failure alone never authorizes another launch.
+
+命令钩子只向标准输出写入一个 JSON 对象。启动钩子必须先向宿主核实接替会话已就绪，并核对会话标识、提供方、宿主和工作树。归档前仍会检查 PID。钩子收到的 `archiveAttemptedAt` 表示尝试时间，只有确认归档成功后才会填写 `archivedAt`。预览、跳过、仅改名、失败或回读未确认时，查看 `lastError`。
+
+同一工作区的监听器应共用 `--cwd`。同一宿主、工作树、原会话和代次只允许启动一次。明确未启动时可以重试。回执丢失或启动结果不明时，保留登记记录和原窗口，先向宿主核对状态。归档失败不会触发重复启动。
+
 ---
 
 <a id="中文配置指南"></a>

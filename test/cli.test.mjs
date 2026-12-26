@@ -158,7 +158,9 @@ test("CLI watch hook flags are dry-run safe by default, pass summary payload, an
         "const [,, mode, target] = process.argv;",
         "const summary = JSON.parse(process.env.CONTEXT_BATON_SUMMARY || '{}');",
         `fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ mode, target, summary }) + '\\n');`,
-        "if (mode === 'rollover') process.stdout.write(JSON.stringify({ ok: true, supersededBy: 'sess-b' }));",
+        "const receipt = { ok: true, dryRun: false, skipped: false };",
+        "if (mode === 'rollover') Object.assign(receipt, { supersededBy: 'sess-b', hostVerified: true, ready: true });",
+        "process.stdout.write(JSON.stringify(receipt));",
       ].join("\n")
     );
 
@@ -206,6 +208,9 @@ test("CLI watch hook flags are dry-run safe by default, pass summary payload, an
     assert.equal(mismatch.archived, false);
     assert.match(mismatch.archiveReason, /^PID_VERIFY_FAILED:/);
 
+    // The previous launch already consumed generation 1, despite the PID refusal.
+    const status = JSON.parse(fs.readFileSync(statusPath, "utf8"));
+    fs.writeFileSync(statusPath, JSON.stringify({ ...status, generation: 2 }));
     // Matching PID runs archive-old hook with summary payload
     fs.rmSync(logPath, { force: true });
     const applyOut = runCli([
@@ -240,9 +245,11 @@ test("CLI watch hook flags are dry-run safe by default, pass summary payload, an
     assert.equal(events[1].summary.title, "Sidebar cleanup");
     assert.equal(events[1].summary.supersededBy, "sess-b");
     assert.equal(events[1].summary.batonId, "baton-a");
-    assert.equal(events[1].summary.generation, 1);
+    assert.equal(events[1].summary.generation, 2);
     assert.equal(events[1].summary.decisionCount, 3);
-    assert.equal(typeof events[1].summary.archivedAt, "string");
+    assert.equal(events[1].summary.archivedAt, null);
+    assert.equal(typeof events[1].summary.archiveAttemptedAt, "string");
+    assert.equal(typeof applied.summary.archivedAt, "string");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

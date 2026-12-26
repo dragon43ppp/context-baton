@@ -107,7 +107,7 @@ export function normalizeAdapterArgv(rawArgv = process.argv.slice(2), env = proc
     const summary = readSummary(summaryRaw);
 
     const isArchiveCall =
-      Boolean(summary.archivedAt) ||
+      Boolean(summary.archiveAttemptedAt || summary.archivedAt) ||
       (Boolean(summary.handoffPath) && target !== summary.handoffPath && !/\.md$/i.test(target));
     const inferredMode = isArchiveCall ? "archive-old" : "on-rollover";
     normalized = [inferredMode, ...args];
