@@ -27,7 +27,11 @@ import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 export const DEFAULT_ORCA_EXE =
-  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe";
+  process.env.ORCA_EXE_DEFAULT ||
+  path.join(
+    process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+    "Programs", "orca", "resources", "bin", "orca.exe"
+  );
 
 export const DEFAULT_PROTECTED_SESSION_IDS = Object.freeze([
   "0d7d7028-fffb-4d33-b7b6-c5fa6fecfede",
@@ -147,7 +151,7 @@ export function normalizeWorktreeIdentity(worktreeId) {
 
 export function normalizeDriver(driver) {
   const d = String(driver || "").trim().toLowerCase();
-  if (!d) return "codex";
+  if (!d) return "antigravity";
   if (d === "agy") return "antigravity";
   return d;
 }
@@ -1302,7 +1306,7 @@ function handleOnRollover({ target, summary, flags, protectedIds }) {
 
   const worktreeId = flags.worktree || summary.worktreeId || matchedWorktreeId || null;
   const driver = normalizeDriver(
-    flags.agent || summary.driver || summary.agent || matchedAgent?.agent || "codex"
+    flags.agent || summary.driver || summary.agent || matchedAgent?.agent || "antigravity"
   );
   const prompt = sanitizeSingleLine(`Continue from ${handoffPath}`);
 
