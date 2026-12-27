@@ -116,3 +116,19 @@ test("hook argument --apply cannot enable watch cleanup", (t) => {
   });
   assert.deepEqual(f.readCalls(), []);
 });
+
+
+test("Orca dry-run environment keeps watch worker sweep read-only", async (t) => {
+  const f = fixture(t, [settled("done")]);
+  const oldOrca = process.env.ORCA_EXE;
+  const oldDry = process.env.CONTEXT_BATON_ORCA_DRY_RUN;
+  process.env.ORCA_EXE = f.cli;
+  process.env.CONTEXT_BATON_ORCA_DRY_RUN = "1";
+  t.after(() => {
+    if (oldOrca === undefined) delete process.env.ORCA_EXE; else process.env.ORCA_EXE = oldOrca;
+    if (oldDry === undefined) delete process.env.CONTEXT_BATON_ORCA_DRY_RUN; else process.env.CONTEXT_BATON_ORCA_DRY_RUN = oldDry;
+  });
+  const result = await startWatcher({ once: true, session: { sessionId: "main", tokens: 100 }, apply: true });
+  assert.equal(result.workerReap.released[0].dryRun, true);
+  assert.equal(f.readCalls().filter((c) => c[1] === "worker-release").length, 0);
+});

@@ -611,7 +611,7 @@ export async function startWatcher({
     tickCount++;
     if (tickOpts.apply && reapEveryTicks > 0 && (tickCount === 1 || tickCount % reapEveryTicks === 0)) {
       try {
-        res.workerReap = reapWorkers();
+        res.workerReap = reapWorkers({ dryRun: process.env.CONTEXT_BATON_ORCA_DRY_RUN === "1" });
       } catch {
         res.workerReap = { ok: false, failClosed: true, reason: "WORKER_REAP_ERROR" };
       }
