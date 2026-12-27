@@ -104,3 +104,15 @@ test("watch runs the sweep on its configured cadence", async () => {
   assert.equal(ticks, 3);
   assert.equal(sweeps, 2);
 });
+
+
+test("hook argument --apply cannot enable watch cleanup", (t) => {
+  const f = fixture(t, [settled("done")]);
+  const status = path.join(path.dirname(f.cli), "session.json");
+  fs.writeFileSync(status, JSON.stringify({ sessionId: "main", tokens: 100 }));
+  const cli = fileURLToPath(new URL("../bin/context-baton.mjs", import.meta.url));
+  execFileSync(process.execPath, [cli, "watch", "--status", status, "--once", "--json", "--on-rollover-arg", "--apply"], {
+    env: { ...process.env, ORCA_EXE: f.cli }, encoding: "utf8",
+  });
+  assert.deepEqual(f.readCalls(), []);
+});

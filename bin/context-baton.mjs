@@ -490,7 +490,7 @@ async function runWatch(args) {
   const effectiveThreshold = resolveRolloverThreshold({ model, driver, threshold });
   const intervalMs = intervalRaw !== null ? Number(intervalRaw) : 30000;
   const once = args.includes("--once");
-  const apply = args.includes("--apply");
+  const apply = args.some((arg, i) => arg === "--apply" && !["--on-rollover-arg", "--archive-old-arg", "--transcript-export-arg"].includes(args[i - 1]));
   const jsonFlag = args.includes("--json");
   const activeSessionsFile = getFlagValue(args, "--active-sessions");
   const activeSessions = activeSessionsFile
