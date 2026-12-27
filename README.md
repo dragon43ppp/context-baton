@@ -103,6 +103,32 @@ context-baton redact               # 从 stdin 或文件脱敏敏感凭据
 context-baton bench                # 复现 Token 节省估算模型
 ```
 
+## v2.0.1 接力契约（Node.js ≥ 20）
+
+v1.4 的 `baton prepare` / `baton ack` 及 `trusted-core` 导出保持不变，内部通过 adapter 校验 v2 状态转移；纯函数可独立使用：
+
+```bash
+node --input-type=module <<'JS'
+import { prepare, ack } from "./src/core.mjs";
+const binding = (session_id) => ({ repo_root: "/repo", worktree: "/repo", branch: "main", session_id });
+const session = (session_id) => ({ session_id, lifecycle: "active", activity: "idle", generation: 1,
+  binding: binding(session_id), git: { head_sha: null, is_clean: true, dirty_count: 0 } });
+const state = { active_session_id: "old", sessions: { old: session("old") }, pending: null };
+const now = new Date().toISOString();
+const hash = "a".repeat(64); // 实际调用时使用交接文档的 SHA-256
+const staged = prepare(state, { from_session_id: "old", to_session_id: "new", baton_id: "baton",
+  expected_generation: 1, artifact_sha256: hash, binding: binding("old") }, now);
+if (!staged.response.ok) throw new Error(staged.response.code);
+staged.state.sessions.new = session("new"); // 宿主注册已观察到的后继会话
+const result = ack(staged.state, { to_session_id: "new", baton_id: "baton", generation: 2,
+  artifact_sha256: hash, binding: binding("new") }, now, { timeoutMs: 900000 });
+if (!result.response.ok) throw new Error(result.response.code);
+console.log(result.response.phase, result.state.active_session_id); // acked new
+JS
+```
+
+重复 ack 返回 `HANDOFF_PENDING_MISSING`，过期 ack 返回 `HANDOFF_TIMEOUT`，不会转移原会话所有权。宿主应原子持久化返回的 `state`，并在 ack 前核对交接文档哈希与真实会话绑定。
+
 ## T3 Code 接入示例
 
 ```js

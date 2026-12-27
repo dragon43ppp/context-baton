@@ -36,6 +36,7 @@ All four primitives return `{ "ok": true, ... }` on success or a deterministic s
         "HANDOFF_ALREADY_PENDING",
         "HANDOFF_PENDING_MISSING",
         "HANDOFF_ACK_MISMATCH",
+        "HANDOFF_TIMEOUT",
         "INVALID_ARGUMENT"
       ]
     },
@@ -58,6 +59,7 @@ All four primitives return `{ "ok": true, ... }` on success or a deterministic s
 | `GENERATION_CONFLICT` | Stale `expected_generation`; another handoff or state mutation already advanced `generation`. |
 | `HANDOFF_ALREADY_PENDING` | A pending handoff is already staged for the current `generation` and `replace_pending` is `false`. |
 | `HANDOFF_PENDING_MISSING` | `handoff_ack` was called with no staged pending handoff. |
+| `HANDOFF_TIMEOUT` | A staged handoff reached its deadline before acknowledgement; old session remains active. |
 | `HANDOFF_ACK_MISMATCH` | `baton_id`, `generation`, or `artifact_sha256` does not match the staged handoff; old session stays `active`. |
 | `INVALID_ARGUMENT` | Input payload failed JSON Schema validation. |
 

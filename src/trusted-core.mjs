@@ -1,3 +1,4 @@
+import { prepareV1Handoff, ackV1Handoff } from "./adapters/v1.4.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
@@ -2195,6 +2196,15 @@ export function rollbackFromPrev({ repoRoot, scope = null } = {}) {
   });
 }
 
+function checkV2Handoff(transition) {
+  try {
+    return transition();
+  } catch (err) {
+    if (!err.code) throw err;
+    throw new TrustedCoreError(err.code === "INVALID_ARGUMENT" ? ERROR_CODES.SCHEMA_INVALID : err.code, err.message);
+  }
+}
+
 /**
  * Phase 1 of Two-Phase Handoff: write pending handoff state WITHOUT deactivating or overwriting
  * the active owner or CURRENT.md.
@@ -2348,6 +2358,18 @@ export function prepareHandoff({
       allowlist
     );
     const pendingRecord = validatePendingHandoffSchema(sanitizedPending);
+    const previous = replacePending && fs.existsSync(paths.pendingJsonPath) ? readPending(paths) : null;
+    const previousV2 = previous?.state === "pending" &&
+      previous.base_generation === owner.generation && previous.from_session_id === owner.active_session_id ? {
+      from_session_id: previous.from_session_id, to_session_id: previous.to_session_id,
+      baton_id: previous.baton_id, generation: previous.generation,
+      artifact_sha256: computeSha256(fs.readFileSync(paths.pendingMdPath)), prepared_at: previous.prepared_at,
+    } : null;
+    checkV2Handoff(() => prepareV1Handoff({ owner, live, toSessionId: pendingRecord.to_session_id,
+      batonId: pendingRecord.baton_id, expectedGeneration, artifactSha256: computeSha256(markdown),
+      preparedAt: now, requireCleanWorktree, replacePending,
+      pending: previousV2,
+    }));
     const pendingJson = JSON.stringify(pendingRecord, null, 2) + "\n";
     assertFinalSerializedClean(pendingJson, { allowlist });
 
@@ -2535,6 +2557,8 @@ export function ackHandoff({
     if (expireIfDue(paths, pending).state === "expired") {
       throw new TrustedCoreError(ERROR_CODES.HANDOFF_TIMEOUT, "The handoff expired during verification.");
     }
+    checkV2Handoff(() => ackV1Handoff({ owner, live, pending, artifactSha256: computeSha256(fs.readFileSync(paths.pendingMdPath)),
+      committedAt: new Date().toISOString(), requireCleanWorktree }));
     // Promote validated pending baton to active.
     const now = new Date().toISOString();
     const activeBaton = validateBatonSchema({
