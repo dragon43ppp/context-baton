@@ -147,3 +147,14 @@ test("ack mismatch, missing successor, binding drift and dirty git retain active
   assert.equal(ack(dirty, { ...acknowledgement(), require_clean_worktree: false }, time).response.ok, true);
   assert.equal(ack(staged(), acknowledgement(), "invalid").response.code, "INVALID_ARGUMENT");
 });
+
+test("ack deadline is inclusive, rejects invalid timeouts and never transfers on expiry", () => {
+  const state = staged();
+  assert.equal(ack(state, acknowledgement(), "2026-12-26T10:00:01.000Z", { timeoutMs: 1000 }).response.code, "HANDOFF_TIMEOUT");
+  assert.equal(ack(state, acknowledgement(), time, { timeoutMs: 0 }).response.code, "INVALID_ARGUMENT");
+  assert.equal(state.active_session_id, "old");
+  assert.equal(state.pending.baton_id, "baton");
+  const committed = ack(state, acknowledgement(), time, { timeoutMs: 1000 });
+  assert.equal(committed.response.ok, true);
+  assert.equal(ack(committed.state, acknowledgement(), time).response.code, "HANDOFF_PENDING_MISSING");
+});
