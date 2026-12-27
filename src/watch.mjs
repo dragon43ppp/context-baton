@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
+import { reapSettledWorkers } from "../scripts/orca-rollover-hook.mjs";
 import {
   checkRotation,
   classifySessionOutput,
@@ -599,11 +600,22 @@ export async function startWatcher({
   once = false,
   signal = null,
   onTick = null,
+  reapEveryTicks = 10,
+  reapWorkers = reapSettledWorkers,
   ...tickOpts
 } = {}) {
   const safeInterval = Number.isFinite(intervalMs) && intervalMs >= 50 ? intervalMs : DEFAULT_INTERVAL_MS;
+  let tickCount = 0;
   const runOne = () => {
     const res = runWatchTick(tickOpts);
+    tickCount++;
+    if (tickOpts.apply && reapEveryTicks > 0 && (tickCount === 1 || tickCount % reapEveryTicks === 0)) {
+      try {
+        res.workerReap = reapWorkers();
+      } catch {
+        res.workerReap = { ok: false, failClosed: true, reason: "WORKER_REAP_ERROR" };
+      }
+    }
     if (typeof onTick === "function") onTick(res);
     return res;
   };

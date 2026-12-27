@@ -9,6 +9,7 @@
  *   node scripts/orca-rollover-hook.mjs on-rollover <handoffPath> [summaryJson] [--dry-run] [--cwd <dir>] [--agent <id>] [--worktree <id>] [--rename-project] [--legacy-title]
  *   node scripts/orca-rollover-hook.mjs archive-old <sessionId> [summaryJson] [--dry-run] [--superseded-by <id>] [--handoff <path>] [--kind chat|terminal] [--session <orcaSessionId>] [--terminal <handle>] [--title <title>] [--next-gen <label>] [--require-successor-idle] [--no-subagent-cleanup]
  *   node scripts/orca-rollover-hook.mjs preview-cleanup [worktreeSelector] [--worktree <selector>]
+ *   node scripts/orca-rollover-hook.mjs reap-settled [--dry-run] [--json]
  *
  * Safety & fail-closed rules:
  *   - NEVER physically deletes session records/tombstones (no `agentSession.delete`; history stays readable via `orca agent read`).
@@ -518,6 +519,8 @@ export function parseArgs(argv) {
     const a = argv[i];
     if (a === "--dry-run") {
       flags.dryRun = true;
+    } else if (a === "--json") {
+      // Accepted for callers; output is always JSON.
     } else if (a === "--rename-project") {
       flags.renameProject = true;
     } else if (a === "--legacy-title") {
@@ -652,6 +655,79 @@ export function listOrcaWorkers(orcaExe, mockWorkersFile = null) {
     return Array.isArray(workers) ? workers : [];
   } catch {
     return [];
+  }
+}
+
+/** Release only unambiguously settled, owned, due supervised workers. A failed or malformed list releases nothing. */
+export function reapSettledWorkers({
+  orcaExe = process.env.ORCA_EXE || DEFAULT_ORCA_EXE,
+  mockWorkersFile = null,
+  dryRun = false,
+  protectedIds = getProtectedIds(),
+  now = Date.now(),
+} = {}) {
+  const released = [];
+  const skipped = [];
+  let parsed;
+  try {
+    parsed = mockWorkersFile
+      ? JSON.parse(fs.readFileSync(mockWorkersFile, "utf8"))
+      : runOrcaJson(orcaExe, ["orchestration", "worker-list", "--json"], { timeoutMs: 15000 });
+    if (parsed?.ok === false) throw new Error("WORKER_LIST_FAILED");
+    const workers = parsed?.result?.workers ?? parsed?.workers;
+    if (!Array.isArray(workers)) throw new Error("INVALID_WORKER_LIST");
+    const seen = new Set();
+    const counts = new Map();
+    for (const worker of workers) {
+      const id = String(worker?.dispatchId || "").trim();
+      if (id) counts.set(id, (counts.get(id) || 0) + 1);
+    }
+    for (const w of workers) {
+      if (!w || typeof w !== "object") {
+        skipped.push({ reason: "INVALID_WORKER" });
+        continue;
+      }
+      const dispatchId = String(w.dispatchId || "").trim();
+      const sessionId = stripOrcaSessionPrefix(w.orcaSessionId || w.sessionId || w.projection?.orcaSessionId || "");
+      const entry = { dispatchId: dispatchId || null, orcaSessionId: sessionId || null };
+      const workerState = String(w.workerState || w.status || "").trim().toLowerCase();
+      const dispatchStatus = String(w.dispatchStatus || "").trim().toLowerCase();
+      const activity = String(w.projection?.stage?.activity || "").trim().toLowerCase();
+      const terminalState = String(w.terminalState || "").trim().toLowerCase();
+      const releaseState = String(w.resource?.releaseState || "").trim().toLowerCase();
+      const autoReleaseAt = w.resource?.autoReleaseAt ?? w.autoReleaseAt;
+      let reason = null;
+      if (!dispatchId || seen.has(dispatchId) || counts.get(dispatchId) !== 1) reason = "INVALID_OR_DUPLICATE_DISPATCH";
+      else if (!sessionId || [sessionId, w.parentSessionId, w.coordinatorSessionId, w.callerSessionId, w.fromSessionId, w.sourceSessionId]
+        .some((id) => id && protectedIds.has(stripOrcaSessionPrefix(id)))) reason = "PROTECTED_OR_UNKNOWN_SESSION";
+      else if ([workerState, dispatchStatus, activity, terminalState, releaseState].some((state) => ACTIVE_STATES.has(state))) reason = "ACTIVE_SUBAGENT_STATE";
+      else if (w.resource?.retainedReason || w.retainedReason || releaseState === "retained") reason = "USER_RETAINED";
+      else if ([terminalState, releaseState].some((state) => ["released", "already_released"].includes(state))) reason = "ALREADY_RELEASED";
+      else if (workerState !== "succeeded" || dispatchStatus !== "completed" || activity !== "done" ||
+        !["reclaimable", "release_pending"].includes(terminalState) ||
+        !["reclaimable", "release_pending"].includes(releaseState) ||
+        w.resource?.ownerDispatchId !== dispatchId || w.resource?.ownershipState !== "owned") reason = "NOT_RECLAIMABLE";
+      else if (autoReleaseAt != null && (!Number.isFinite(Number(new Date(autoReleaseAt))) || Number(new Date(autoReleaseAt)) > now)) reason = "AUTO_RELEASE_NOT_DUE";
+      seen.add(dispatchId);
+      if (reason) {
+        skipped.push({ ...entry, reason });
+        continue;
+      }
+      if (dryRun) {
+        released.push({ ...entry, dryRun: true });
+        continue;
+      }
+      try {
+        const result = runOrcaJson(orcaExe, ["orchestration", "worker-release", "--dispatch", dispatchId, "--json"]);
+        if (!result || result.ok === false || result.raw) throw new Error("WORKER_RELEASE_FAILED");
+        released.push(entry);
+      } catch (err) {
+        skipped.push({ ...entry, reason: "WORKER_RELEASE_FAILED", error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return { ok: true, mode: "reap-settled", dryRun, released, skipped };
+  } catch (err) {
+    return { ok: false, mode: "reap-settled", dryRun, failClosed: true, released: [], skipped: [], reason: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -1956,6 +2032,7 @@ export function main(argv = process.argv.slice(2)) {
         "  orca-rollover-hook.mjs on-rollover <handoffPath> [summaryJson] [--dry-run] [--cwd <dir>] [--agent <id>] [--worktree <id>] [--rename-project] [--legacy-title]",
         "  orca-rollover-hook.mjs archive-old <sessionId> [summaryJson] [--dry-run] [--superseded-by <id>] [--handoff <path>] [--kind chat|terminal] [--session <id>] [--terminal <handle>] [--title <title>] [--next-gen <label>] [--require-successor-idle] [--no-subagent-cleanup]",
         "  orca-rollover-hook.mjs preview-cleanup [worktreeSelector] [--worktree <selector>]",
+        "  orca-rollover-hook.mjs reap-settled [--dry-run] [--json]",
         "",
         "Fail-closed guarantees:",
         "  - Preserves session history/tombstones (never calls destructive session delete).",
@@ -1975,6 +2052,9 @@ export function main(argv = process.argv.slice(2)) {
     out = handleOnRollover({ target, summary, flags, protectedIds });
   } else if (mode === "archive-old") {
     out = handleArchiveOld({ target, summary, flags, protectedIds });
+  } else if (mode === "reap-settled") {
+    const payload = reapSettledWorkers(flags);
+    out = { exitCode: payload.ok ? 0 : 1, payload };
   } else if (mode === "preview-cleanup" || mode === "cleanup-worktree") {
     out = handlePreviewCleanup({ target, flags: { ...flags, dryRun: true }, protectedIds });
   } else {
