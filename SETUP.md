@@ -50,6 +50,28 @@ Short tasks `<60K` tokens, tight cache-warm editing loops, or `UNKNOWN`/`WAITING
 - **Never** tell a Codex coordinator inside a handoff prompt to "spawn Antigravity/Claude/Gemini subagents internally." Codex's built-in subagent tool cannot switch providers, so it silently spawns parallel high-tier Codex threads (even if labeled `antigravity_*`), multiplying quota burn on the same ChatGPT Plus account until it hits a session limit.
 - **Always** launch real cross-provider workers externally from the host orchestrator (e.g. `orca agent launch --agent antigravity ...`), keeping the top-tier coordinator strictly as a single low-token planner/reviewer.
 
+## Windows 登录自启与巡检
+
+只有运行中的 `watch --apply` 才会自动回收：首次 tick 与之后每 10 tick（默认每 tick 30 秒）独立调用 `orca orchestration worker-list --json`，不需要 rollover。watch 停止则不会自动回收；手动兜底可运行 `node scripts/orca-rollover-hook.mjs reap-settled --dry-run --json` 检查，再去掉 `--dry-run` 执行。读取失败不释放任何 worker。
+
+以仓库放在 `C:\context-baton` 为例，在该目录新建 `live-watch.cmd`（把路径改为自己的安装路径）。`--status` **必须**指向 Orca 接入持续更新的 JSON 文件，不能指向不存在的文件；先手动运行脚本确认能读到状态，再注册任务。Node 20+ 和 Orca CLI（或 `ORCA_EXE` 指向的 `orca.exe`）应在登录账号下可用。
+
+```bat
+@echo off
+cd /d C:\context-baton
+node bin\context-baton.mjs watch --status "C:\context-baton\session.json" --cwd "C:\context-baton" --apply --json
+```
+
+在**同一个 Windows 用户**的 `cmd.exe` 中注册登录启动（默认不会由 npm 安装自动创建系统任务）：
+
+```bat
+schtasks /create /f /tn ContextBatonLiveWatch /tr C:\context-baton\live-watch.cmd /sc onlogon
+schtasks /run /tn ContextBatonLiveWatch
+schtasks /query /tn ContextBatonLiveWatch /v /fo list
+```
+
+登录后检查任务是否处于 Running、`Last Result` 是否正常，并核对 watch 进程仍在；任务若退出，不会靠每次 tick 自动重启，须修复状态文件/路径后重新运行。需要在进程中断后也定时恢复的场景，可额外注册一个每 5 分钟执行 `reap-settled` 的独立定时任务；**不要**同时启动多个长期 watch。`watch` 默认 dry-run；移除 `--apply` 后不会释放 worker。Windows 启动文件夹的 `.vbs` 方式也可调用上述 `.cmd`，但同一台机器只选一种登录启动方式。
+
 ## 7. Fail-Closed Orca Auto-Archive, Subagent Release & CLI Gap Fallback
 
 - **Preview retired tabs & stuck `Failed` badges (read-only)**:
