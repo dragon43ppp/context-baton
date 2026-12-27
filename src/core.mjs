@@ -649,7 +649,7 @@ export function prepare(state, input, preparedAt) {
   if (badState) return failed(state, "INVALID_ARGUMENT", badState);
   const badTime = validate({ type: "string", format: "date-time" }, preparedAt, "preparedAt");
   if (badTime) return failed(state, "INVALID_ARGUMENT", badTime);
-  const source = state.sessions[input.from_session_id];
+  const source = Object.hasOwn(state.sessions, input.from_session_id) ? state.sessions[input.from_session_id] : null;
   if (!source) return failed(state, "SESSION_NOT_FOUND", "Source session not found");
   if (source.lifecycle === "superseded") return failed(state, "SESSION_SUPERSEDED", "Source is superseded");
   if (state.active_session_id !== input.from_session_id) return failed(state, "SESSION_NOT_FOUND", "Source is not the active owner");
@@ -694,7 +694,7 @@ export function ack(state, input, committedAt, { timeoutMs } = {}) {
       pending.generation !== input.generation || pending.artifact_sha256 !== input.artifact_sha256) {
     return failed(state, "HANDOFF_ACK_MISMATCH", "Acknowledgement does not match pending handoff");
   }
-  const successor = state.sessions[input.to_session_id];
+  const successor = Object.hasOwn(state.sessions, input.to_session_id) ? state.sessions[input.to_session_id] : null;
   if (!successor) return failed(state, "SESSION_NOT_FOUND", "Successor session not found");
   if (successor.lifecycle === "superseded") return failed(state, "SESSION_SUPERSEDED", "Successor is superseded");
   const source = state.sessions[pending.from_session_id];

@@ -159,3 +159,13 @@ test("ack deadline is inclusive, rejects invalid timeouts and never transfers on
   assert.equal(committed.response.ok, true);
   assert.equal(ack(committed.state, acknowledgement(), time).response.code, "HANDOFF_PENDING_MISSING");
 });
+
+test("inherited session names are not treated as registered successors", () => {
+  const input = { ...prep(), to_session_id: "toString" };
+  const state = prepare(initial(), input, time).state;
+  const response = ack(state, { ...acknowledgement(), to_session_id: "toString",
+    binding: binding("toString") }, time);
+  assert.strictEqual(response.state, state);
+  assert.equal(response.response.code, "SESSION_NOT_FOUND");
+  assert.equal(state.active_session_id, "old");
+});
