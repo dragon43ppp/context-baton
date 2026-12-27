@@ -2359,7 +2359,8 @@ export function prepareHandoff({
     );
     const pendingRecord = validatePendingHandoffSchema(sanitizedPending);
     const previous = replacePending && fs.existsSync(paths.pendingJsonPath) ? readPending(paths) : null;
-    const previousV2 = previous?.state === "pending" ? {
+    const previousV2 = previous?.state === "pending" &&
+      previous.base_generation === owner.generation && previous.from_session_id === owner.active_session_id ? {
       from_session_id: previous.from_session_id, to_session_id: previous.to_session_id,
       baton_id: previous.baton_id, generation: previous.generation,
       artifact_sha256: computeSha256(fs.readFileSync(paths.pendingMdPath)), prepared_at: previous.prepared_at,

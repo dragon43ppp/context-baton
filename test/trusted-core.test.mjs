@@ -113,6 +113,11 @@ test("Fault 1: half-written / corrupted CURRENT.md recovers cleanly via PREV.md 
       repoRoot: dir, generation: pending.generation, batonId: pending.baton_id,
       prdHash: pending.prd_hash, toBinding: pending.binding,
     }), { code: ERROR_CODES.GENERATION_CONFLICT });
+    const replacement = prepareHandoff({ repoRoot: dir, expectedGeneration: 3,
+      fromBinding: rolled.owner.binding, toSessionId: "after-rollback",
+      sections: validSections(), replacePending: true });
+    assert.equal(replacement.pending.base_generation, 3);
+    assert.equal(getTrustedStatus(dir).owner.active_session_id, "sess-alpha");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
