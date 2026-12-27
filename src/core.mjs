@@ -505,6 +505,7 @@ const schemaDefinitions = {
           "HANDOFF_ALREADY_PENDING",
           "HANDOFF_PENDING_MISSING",
           "HANDOFF_ACK_MISMATCH",
+          "HANDOFF_TIMEOUT",
           "INVALID_ARGUMENT"
         ]
       },
