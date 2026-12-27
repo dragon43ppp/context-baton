@@ -20,7 +20,7 @@ const settled = (dispatchId, overrides = {}) => ({
   ...overrides,
 });
 
-function fixture(t, workers) {
+function fixture(t, workers, { failRelease = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-reap-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const list = path.join(dir, "workers.json");
@@ -31,7 +31,7 @@ function fixture(t, workers) {
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
 if (args[1] === "worker-list") process.stdout.write(fs.readFileSync(${JSON.stringify(list)}, "utf8"));
-else if (args[1] === "worker-release") process.stdout.write(JSON.stringify({ ok: true, result: { status: "released" } }));
+else if (args[1] === "worker-release") process.stdout.write(JSON.stringify({ ok: ${!failRelease}, result: { status: "released" } }));
 else process.exit(1);
 `);
   return { cli, list, calls, readCalls: () => fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").trim().split("\n").map(JSON.parse) : [] };
@@ -131,4 +131,17 @@ test("Orca dry-run environment keeps watch worker sweep read-only", async (t) =>
   const result = await startWatcher({ once: true, session: { sessionId: "main", tokens: 100 }, apply: true });
   assert.equal(result.workerReap.released[0].dryRun, true);
   assert.equal(f.readCalls().filter((c) => c[1] === "worker-release").length, 0);
+});
+
+
+test("failed release reports failure and nonzero CLI exit", (t) => {
+  const f = fixture(t, [settled("done")], { failRelease: true });
+  const result = reapSettledWorkers({ orcaExe: f.cli });
+  assert.equal(result.ok, false);
+  assert.equal(result.skipped[0].reason, "WORKER_RELEASE_FAILED");
+  assert.throws(() => execFileSync(process.execPath, [hook, "reap-settled", "--orca-exe", f.cli], { encoding: "utf8" }), (err) => {
+    assert.equal(err.status, 1);
+    assert.equal(JSON.parse(err.stdout).skipped[0].reason, "WORKER_RELEASE_FAILED");
+    return true;
+  });
 });

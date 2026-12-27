@@ -725,7 +725,7 @@ export function reapSettledWorkers({
         skipped.push({ ...entry, reason: "WORKER_RELEASE_FAILED", error: err instanceof Error ? err.message : String(err) });
       }
     }
-    return { ok: true, mode: "reap-settled", dryRun, released, skipped };
+    return { ok: !skipped.some((entry) => entry.reason === "WORKER_RELEASE_FAILED"), mode: "reap-settled", dryRun, released, skipped };
   } catch (err) {
     return { ok: false, mode: "reap-settled", dryRun, failClosed: true, released: [], skipped: [], reason: err instanceof Error ? err.message : String(err) };
   }
