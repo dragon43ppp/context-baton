@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
+import { reapSettledWorkers } from "../scripts/orca-rollover-hook.mjs";
 import {
   checkRotation,
   classifySessionOutput,
@@ -118,6 +119,10 @@ function buildSummaryEnv(summary) {
     CONTEXT_BATON_HANDOFF_PATH: summary.handoffPath ? String(summary.handoffPath) : "",
     CONTEXT_BATON_DECISION_COUNT: String(summary.decisionCount ?? 0),
     CONTEXT_BATON_ARCHIVED_AT: summary.archivedAt ? String(summary.archivedAt) : "",
+    CONTEXT_BATON_HANDOFF_CONFIRMED:
+      summary.handoffConfirmed === null || summary.handoffConfirmed === undefined
+        ? ""
+        : String(Boolean(summary.handoffConfirmed)),
   };
 }
 
@@ -175,6 +180,7 @@ export function runWatchTick({
   freeRamBytes = os.freemem(),
   onRollover = null,
   archiveOld = null,
+  requireConfirmedSuccessor = false,
   transcriptExport = null,
   transcriptTrustBoundary = "external_log",
   scope = null,
@@ -427,6 +433,7 @@ export function runWatchTick({
 
   // 6b. Launch successor window via safe hook/execFileSync array (no raw shell)
   let successor = { ok: false, skipped: true };
+  let successorMeta = {};
   if (onRollover) {
     try {
       const rolloverEnv = buildSummaryEnv(summaryBase);
@@ -434,14 +441,55 @@ export function runWatchTick({
         ? runCommandSpec(onRollover, [handoffPath, summaryBase], effectiveCwd)
         : runCommandSpec(onRollover, [handoffPath, JSON.stringify(summaryBase)], effectiveCwd, rolloverEnv);
       successor = res && typeof res === "object" ? { ...res, ok: res.ok !== false } : { ok: Boolean(res) };
-      if (successor.supersededBy && !summaryBase.supersededBy) {
-        summaryBase.supersededBy = String(successor.supersededBy);
-      } else if (typeof successor.stdout === "string" && successor.stdout.startsWith("{") && !summaryBase.supersededBy) {
+
+      let parsedOut = null;
+      if (typeof successor.stdout === "string" && successor.stdout.trim().startsWith("{")) {
         try {
-          const parsedOut = JSON.parse(successor.stdout);
-          if (parsedOut?.supersededBy) summaryBase.supersededBy = String(parsedOut.supersededBy);
-          if (parsedOut?.batonId && !summaryBase.batonId) summaryBase.batonId = String(parsedOut.batonId);
+          parsedOut = JSON.parse(successor.stdout.trim());
         } catch {}
+      }
+      const metaSrc = parsedOut && typeof parsedOut === "object" ? parsedOut : successor;
+      if (metaSrc && typeof metaSrc === "object") {
+        successorMeta = metaSrc;
+        if (metaSrc.ok === false) {
+          successor.ok = false;
+        }
+        if (metaSrc.supersededBy && !summaryBase.supersededBy) {
+          summaryBase.supersededBy = String(metaSrc.supersededBy);
+        }
+        if (metaSrc.batonId && !summaryBase.batonId) {
+          summaryBase.batonId = String(metaSrc.batonId);
+        }
+        if ("handoffConfirmed" in metaSrc) {
+          summaryBase.handoffConfirmed = Boolean(metaSrc.handoffConfirmed);
+        }
+        if ("successorHealthy" in metaSrc) {
+          summaryBase.successorHealthy = Boolean(metaSrc.successorHealthy);
+        }
+        if (metaSrc.promptOutcome !== undefined) {
+          summaryBase.promptOutcome = metaSrc.promptOutcome;
+        }
+      }
+      if (!successor.ok) {
+        const errDetail =
+          (successorMeta && (successorMeta.error || successorMeta.reason)) ||
+          "successor hook returned ok=false";
+        return {
+          action: "rollover_failed",
+          reason: "SUCCESSOR_LAUNCH_FAILED",
+          sessionId,
+          tokens,
+          threshold: resolvedThreshold,
+          handoffPath,
+          transcriptExported,
+          transcriptPath,
+          transcriptSeq,
+          transcriptExportReason,
+          archived: false,
+          summary: summaryBase,
+          error: redactSecrets(String(errDetail)),
+          apply: true,
+        };
       }
     } catch (err) {
       return {
@@ -463,12 +511,28 @@ export function runWatchTick({
     }
   }
 
-  // 7. Close/archive old window ONLY if successor succeeded AND PID identity verified
+  // 7. Close/archive old window ONLY if successor succeeded, is confirmed healthy, AND PID identity verified
   let archived = false;
   let archiveReason = "NOT_REQUESTED";
   if (archiveOld) {
+    const mustConfirmSuccessor =
+      Boolean(requireConfirmedSuccessor) ||
+      successorMeta?.mode === "on-rollover" ||
+      successorMeta?.requireConfirmedSuccessor === true;
+    const confirmedSuccessorId = String(summaryBase.supersededBy || "").trim();
+
     if (!onRollover || !successor.ok) {
       archiveReason = "SUCCESSOR_NOT_CONFIRMED";
+    } else if (successorMeta?.dryRun === true) {
+      archiveReason = "SUCCESSOR_DRY_RUN";
+    } else if (successorMeta?.handoffConfirmed === false) {
+      archiveReason = "SUCCESSOR_HANDOFF_UNCONFIRMED";
+    } else if (successorMeta?.successorHealthy === false) {
+      archiveReason = "SUCCESSOR_UNHEALTHY";
+    } else if (confirmedSuccessorId && confirmedSuccessorId === sessionId) {
+      archiveReason = "SELF_SUPERSESSION_FORBIDDEN";
+    } else if (mustConfirmSuccessor && !confirmedSuccessorId) {
+      archiveReason = "MISSING_CONFIRMED_SUCCESSOR";
     } else {
       const pidCheck = verifyPidIdentity(effectiveExpectedPid, effectiveCurrentPid);
       if (!pidCheck.ok) {
@@ -536,11 +600,22 @@ export async function startWatcher({
   once = false,
   signal = null,
   onTick = null,
+  reapEveryTicks = 10,
+  reapWorkers = reapSettledWorkers,
   ...tickOpts
 } = {}) {
   const safeInterval = Number.isFinite(intervalMs) && intervalMs >= 50 ? intervalMs : DEFAULT_INTERVAL_MS;
+  let tickCount = 0;
   const runOne = () => {
     const res = runWatchTick(tickOpts);
+    tickCount++;
+    if (tickOpts.apply && reapEveryTicks > 0 && (tickCount === 1 || tickCount % reapEveryTicks === 0)) {
+      try {
+        res.workerReap = reapWorkers({ dryRun: process.env.CONTEXT_BATON_ORCA_DRY_RUN === "1" });
+      } catch {
+        res.workerReap = { ok: false, failClosed: true, reason: "WORKER_REAP_ERROR" };
+      }
+    }
     if (typeof onTick === "function") onTick(res);
     return res;
   };

@@ -103,6 +103,10 @@ context-baton redact               # 从 stdin 或文件脱敏敏感凭据
 context-baton bench                # 复现 Token 节省估算模型
 ```
 
+### Windows 登录自启（回收 worker 必需）
+
+`reap-settled` 可随时手动运行，但自动回收**依赖运行中的 watch**：`watch --apply` 启动后首次及每 10 个 tick 扫描已完成的 Orca worker，即使没有切窗。只安装 npm 包或启动 Orca 并不会注册登录任务；请按 [SETUP.md](SETUP.md#windows-登录自启与巡检) 用 `schtasks /create /tn ContextBatonLiveWatch /tr ... /sc onlogon` 配置一次，并检查任务仍在运行。`--status` 必须指向由你的 Orca 接入持续更新的 JSON 状态文件；watch 默认 dry-run，不加 `--apply` 不会释放 worker。
+
 ## T3 Code 接入示例
 
 ```js

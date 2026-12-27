@@ -78,6 +78,8 @@ npx --yes github:fatedawn/context-baton watch --status session.json --cwd . --ha
 npx --yes github:fatedawn/context-baton snapshot . --json
 ```
 
+**Windows login auto-start:** Automatic worker cleanup requires a running `watch --apply` process; installing the package alone does not register a login task. Configure `schtasks /create /tn ContextBatonLiveWatch /tr ... /sc onlogon` once using the [SETUP.md instructions](SETUP.md#windows-登录自启与巡检). Point `--status` at a JSON file continuously updated by your Orca integration; the sweep runs on the first tick and every ten ticks, even without a rollover. Without `--apply`, watch is a dry-run and never releases workers.
+
 ### 2. One-Click Handoff Continuation (Cursor / GUI Chat Panels)
 
 ```bash
