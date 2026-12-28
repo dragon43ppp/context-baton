@@ -326,7 +326,8 @@ export function renderDashboardHtml(data) {
     padding: 7px 10px;
     font: 13px var(--sans);
   }
-  input[type="search"] { flex: 1 1 260px; }
+  input[type="search"] { flex: 1 1 260px; min-width: 0; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   section {
     background: var(--card);
     border: 1px solid var(--border);
@@ -343,7 +344,7 @@ export function renderDashboardHtml(data) {
     align-items: center;
   }
   .count { color: var(--muted); font-size: 12px; font-family: var(--mono); font-weight: 400; }
-  .table-wrap { overflow-x: auto; }
+  .table-wrap { overflow-x: auto; overscroll-behavior-inline: contain; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.03em; }
@@ -366,6 +367,18 @@ export function renderDashboardHtml(data) {
   .tx-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 12px; color: var(--muted); font-family: var(--mono); }
   .tx-body { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; }
   .empty { padding: 18px 16px; color: var(--muted); font-style: italic; }
+  @media (max-width: 600px) {
+    header { padding: 18px 16px; }
+    main { padding: 16px; gap: 16px; }
+    .meta { overflow-wrap: anywhere; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .controls input { grid-column: 1 / -1; width: 100%; }
+    .controls select { min-width: 0; width: 100%; }
+    .table-wrap th:first-child, .table-wrap td:first-child {
+      position: sticky; left: 0; background: var(--card); z-index: 1;
+    }
+  }
 </style>
 </head>
 <body>
@@ -383,7 +396,7 @@ export function renderDashboardHtml(data) {
   </div>
 
   <div class="controls">
-    <input id="search" type="search" placeholder="Search sessions, archive paths, decisions, or redacted transcripts..." autocomplete="off">
+    <input id="search" aria-label="Search dashboard entries" type="search" placeholder="Search sessions, archive paths, decisions, or redacted transcripts..." autocomplete="off">
     <select id="stateFilter" aria-label="Filter by session state">
       <option value="all">All states</option>
       <option value="active">Active only</option>

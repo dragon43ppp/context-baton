@@ -21,8 +21,9 @@ function runCli(args, input) {
 
 test("CLI --help prints usage and guarantees", () => {
   const out = runCli(["--help"]);
-  assert.equal(runCli(["--version"]).trim(), "1.3.1");
-  assert.match(out, /context-baton v1\.3\.1/);
+  const version = JSON.parse(fs.readFileSync(path.resolve(__dirname, "..", "package.json"), "utf8")).version;
+  assert.equal(runCli(["--version"]).trim(), version);
+  assert.ok(out.includes(`context-baton v${version}`));
   assert.match(out, /demo/);
   assert.match(out, /snapshot/);
   assert.match(out, /check/);
@@ -433,5 +434,23 @@ test("resolveRolloverThreshold resolves generic gemini-* to 400k, honors overrid
     assert.equal(sub.reason, "BELOW_THRESHOLD");
   } finally {
     fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("CLI watch emits structured JSONL and no-color plain text", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-jsonl-"));
+  try {
+    const status = path.join(dir, "status.json");
+    fs.writeFileSync(status, JSON.stringify({ id: "one", tokens: 0 }));
+    const lines = runCli(["watch", "--status", status, "--once", "--log-format", "json"]).trim().split("\n").map(JSON.parse);
+    assert.equal(lines[0].event, "watch.start");
+    assert.equal(lines[1].event, "watch.tick");
+    assert.equal(lines[1].result.reason, "BELOW_THRESHOLD");
+    assert.match(lines[1].timestamp, /^\d{4}-\d{2}-\d{2}T/);
+    const plain = runCli(["watch", "--status", status, "--once", "--no-color"]);
+    assert.doesNotMatch(plain, /\x1b\[/);
+    assert.match(plain, /action=none reason=BELOW_THRESHOLD/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

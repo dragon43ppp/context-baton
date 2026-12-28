@@ -407,3 +407,22 @@ test("watch records transcript export failure without crashing rollover", () => 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("watch scanner reuses unchanged safe gate and invalidates on changed file", async () => {
+  const { createWatchScanner } = await import("../src/watch.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "baton-scan-"));
+  const statusFile = path.join(dir, "status.json");
+  try {
+    fs.writeFileSync(statusFile, JSON.stringify({ id: "one", tokens: 100 }));
+    const scan = createWatchScanner({ statusFile, threshold: 200 });
+    const first = scan();
+    assert.equal(scan(), first);
+    fs.writeFileSync(statusFile, JSON.stringify({ id: "second", tokens: 100 }));
+    assert.equal(scan().sessionId, "second");
+    fs.writeFileSync(statusFile, JSON.stringify({ id: "second", tokens: 201, output: "assistant: done\n›" }));
+    assert.equal(scan().action, "would_rollover");
+    assert.notEqual(scan(), scan());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
