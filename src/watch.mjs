@@ -528,6 +528,29 @@ export function runWatchTick({
   };
 }
 
+export function createWatchScanner(tickOpts = {}) {
+  let previousSignature = null;
+  let previousResult = null;
+  const fileSignature = () => {
+    const files = [tickOpts.statusFile, tickOpts.transcriptFile].filter(Boolean);
+    if (!files.length || tickOpts.session) return null;
+    return files.map((file) => {
+      const stat = fs.statSync(file, { bigint: true });
+      return `${file}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    }).join("|");
+  };
+  return () => {
+    const signature = fileSignature();
+    const reusable = previousResult &&
+      (previousResult.reason === "BELOW_THRESHOLD" || previousResult.reason === "SESSION_NOT_IDLE");
+    const res = reusable && signature !== null && signature === previousSignature
+      ? previousResult : runWatchTick(tickOpts);
+    previousSignature = signature;
+    previousResult = res;
+    return res;
+  };
+}
+
 /**
  * Poll a session source repeatedly until aborted or --once finishes.
  */
@@ -539,13 +562,14 @@ export async function startWatcher({
   ...tickOpts
 } = {}) {
   const safeInterval = Number.isFinite(intervalMs) && intervalMs >= 50 ? intervalMs : DEFAULT_INTERVAL_MS;
-  const runOne = () => {
-    const res = runWatchTick(tickOpts);
+  const runOne = createWatchScanner(tickOpts);
+  const tick = () => {
+    const res = runOne();
     if (typeof onTick === "function") onTick(res);
     return res;
   };
 
-  const first = runOne();
+  const first = tick();
   if (once) return first;
 
   return new Promise((resolve) => {
@@ -555,7 +579,7 @@ export async function startWatcher({
         resolve(first);
         return;
       }
-      runOne();
+      tick();
     }, safeInterval);
 
     if (signal) {

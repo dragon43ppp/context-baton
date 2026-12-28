@@ -141,7 +141,9 @@ Watch Options:
   --prompt <text>       CLI prompt text to validate for Windows multiline truncation
   --wrapper <path>      Optional wrapper path (e.g. tool.cmd) for prompt guard
   --platform <name>     Target platform override (win32/linux/darwin)
-  --json                Output structured JSON
+  --json                Output one JSON result per watch tick (no startup lines)
+  --log-format json   Emit structured timestamped JSONL startup and tick events
+  --no-color          Force plain text (also respects NO_COLOR; default is plain text)
 
 Guarantees:
   - Never touches auth.json or provider credentials
@@ -491,6 +493,12 @@ async function runWatch(args) {
   const once = args.includes("--once");
   const apply = args.includes("--apply");
   const jsonFlag = args.includes("--json");
+  const logFormat = getFlagValue(args, "--log-format");
+  if (logFormat !== null && logFormat !== "json" && logFormat !== "text") {
+    throw new Error("--log-format must be json or text.");
+  }
+  const structured = logFormat === "json" && !jsonFlag;
+  const emit = (event, fields) => console.log(JSON.stringify({ timestamp: new Date().toISOString(), level: "info", event, ...fields }));
   const activeSessionsFile = getFlagValue(args, "--active-sessions");
   const activeSessions = activeSessionsFile
     ? JSON.parse(readInput(activeSessionsFile))
@@ -525,7 +533,9 @@ async function runWatch(args) {
     process.exit(1);
   }
 
-  if (!jsonFlag) {
+  if (structured) {
+    emit("watch.start", { autoArchive: !autoArchiveDisabled, threshold: effectiveThreshold, intervalMs, apply });
+  } else if (!jsonFlag) {
     console.log(
       autoArchiveDisabled
         ? "[watch] Safe auto-archive/export is OFF (--no-auto-archive / CONTEXT_BATON_AUTO_ARCHIVE=0)."
@@ -560,6 +570,8 @@ async function runWatch(args) {
     onTick(res) {
       if (jsonFlag) {
         console.log(JSON.stringify(res));
+      } else if (structured) {
+        emit("watch.tick", { result: res });
       } else {
         console.log(`[watch] action=${res.action} reason=${res.reason} tokens=${res.tokens}/${res.threshold} apply=${res.apply}`);
       }

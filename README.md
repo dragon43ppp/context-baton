@@ -103,6 +103,24 @@ context-baton redact               # 从 stdin 或文件脱敏敏感凭据
 context-baton bench                # 复现 Token 节省估算模型
 ```
 
+## 长跑观测示例
+
+```bash
+# 默认 dry-run：JSON 结果适合管道；JSONL 日志带 timestamp/level/event。
+node bin/context-baton.mjs watch --status ./session-status.json --once --json
+node bin/context-baton.mjs watch --status ./session-status.json --log-format json --interval 30000
+node bin/context-baton.mjs history --table --no-color
+node bin/context-baton.mjs dashboard --out .handoff/dashboard.html
+node scripts/bench-performance.mjs  # 1k/10k 行 tick、FSM、切窗门禁的延迟/CPU/吞吐/RSS
+```
+
+`--json` 保持每次 tick 只输出一个结果对象；`--log-format json` 输出带时间戳的启动和 tick 事件。终端默认纯文本，`--no-color` / `NO_COLOR` 环境也保持无 ANSI 控制符。相同状态与 transcript 文件未变化且门禁判定为阈值以下或会话非空闲时，watcher 复用安全判定；文件变化后重新完整检查。
+
+移动端与桌面端 dashboard 示例（浅色）：
+
+![Dashboard desktop light](./docs/screenshots/dashboard-after-1440-light.png)
+![Dashboard mobile light](./docs/screenshots/dashboard-after-390-light.png)
+
 ## T3 Code 接入示例
 
 ```js
